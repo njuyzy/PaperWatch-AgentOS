@@ -49,13 +49,14 @@ def request(db, subscriptions, cmd):
     if kind == "run":
         cfg = subscriptions[cmd["name"]]
         day = cmd.get("day") or datetime.now(ZoneInfo(cfg["timezone"])).date().isoformat()
-        return [enqueue(db, cfg, date.fromisoformat(day).isoformat())]
+        return [enqueue(db, cfg, date.fromisoformat(day).isoformat(), priority=10)]
     if kind == "retry":
         job = int(cmd["job"])
         with db:
             if not db.execute("SELECT 1 FROM jobs WHERE id=? AND state='failed'", (job,)).fetchone():
                 raise ValueError("只能人工重试已失败作业")
             db.execute("UPDATE units SET state='queued',failures=0,ready=0 WHERE job=? AND state='failed'", (job,))
+            db.execute("UPDATE jobs SET priority=MAX(priority,10) WHERE id=?", (job,))
             refresh(db, job)
         return [job]
     raise ValueError("未知命令")

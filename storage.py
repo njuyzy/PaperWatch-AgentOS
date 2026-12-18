@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS sources (
 CREATE TABLE IF NOT EXISTS subscriptions (name TEXT PRIMARY KEY, config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs (
  id INTEGER PRIMARY KEY, subscription TEXT, day TEXT, config TEXT, state TEXT DEFAULT 'queued',
- report TEXT, UNIQUE(subscription, day));
+ report TEXT, priority INTEGER DEFAULT 0, UNIQUE(subscription, day));
 CREATE TABLE IF NOT EXISTS units (
  id INTEGER PRIMARY KEY, job INTEGER, role TEXT, paper TEXT DEFAULT '', state TEXT DEFAULT 'queued',
  attempt INTEGER DEFAULT 0, failures INTEGER DEFAULT 0, ready REAL DEFAULT 0, result TEXT,
@@ -38,16 +38,20 @@ def connect(folder):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+    if "priority" not in columns:
+        db.execute("ALTER TABLE jobs ADD COLUMN priority INTEGER DEFAULT 0")
     return db
 
 
-def enqueue(db, config, day):
+def enqueue(db, config, day, priority=0):
     with db:
         version, _ = resolve(db, config["source"])
         config = dict(config, source_version=version)
-        db.execute("INSERT OR IGNORE INTO jobs(subscription,day,config) VALUES(?,?,?)",
-                   (config["id"], day, encode(config)))
+        db.execute("INSERT OR IGNORE INTO jobs(subscription,day,config,priority) VALUES(?,?,?,?)",
+                   (config["id"], day, encode(config), priority))
         job = db.execute("SELECT id FROM jobs WHERE subscription=? AND day=?", (config["id"], day)).fetchone()[0]
+        db.execute("UPDATE jobs SET priority=MAX(priority,?) WHERE id=?", (priority, job))
         add_unit(db, job, "collect")
     return job
 

@@ -1,4 +1,5 @@
 import asyncio
+import heapq
 import json
 import os
 import socket
@@ -10,6 +11,37 @@ from urllib.error import HTTPError, URLError
 from sources import resolve
 from papers import FIELDS, MISSING, ROOT, fetch, read_card, report, select_by_model, validate_card
 from storage import checkpoint, encode, refresh
+
+
+class PriorityGate:
+    def __init__(self, slots):
+        self.slots = slots
+        self.used = 0
+        self.waiters = []
+        self.seq = 0
+
+    async def acquire(self, priority=0):
+        if self.used < self.slots and not self.waiters:
+            self.used += 1
+            return
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(self.waiters, (-priority, self.seq, fut))
+        self.seq += 1
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                self.release()
+            raise
+
+    def release(self):
+        while self.waiters:
+            _, _, fut = heapq.heappop(self.waiters)
+            if fut.done():
+                continue
+            fut.set_result(True)
+            return
+        self.used -= 1
 
 
 @dataclass
@@ -29,15 +61,16 @@ class Supervisor:
         self.db = db
         self.folder = folder
         self.lock_fd = lock_fd
-        self.permits = asyncio.Semaphore(slots)
+        self.permits = PriorityGate(slots)
         self.process_limit = process_limit
         self.pcbs = {}
-        self.models = asyncio.Semaphore(model_slots)
+        self.models = PriorityGate(model_slots)
         self.source_lock = asyncio.Lock()
         self.next_fetch = 0
         self.backoff = backoff
         self.cursor = 0
         self.active = {}
+        self.preempted = set()
 
     def inputs(self, unit):
         job, role = unit["job"], unit["role"]
@@ -60,16 +93,20 @@ class Supervisor:
                     cards=[cards[p["key"]] for p in papers], subscription=config["id"],
                     target=f'reports/{config["id"]}-{row["day"]}.md')
 
+    def runnable(self):
+        return self.db.execute("""
+            SELECT u.*,j.config,j.priority AS priority FROM units u JOIN jobs j ON j.id=u.job
+            WHERE u.state IN ('queued','retry') AND u.ready<=? AND j.state!='failed'
+            AND NOT EXISTS (SELECT 1 FROM jobs prior WHERE prior.subscription=j.subscription
+                            AND prior.id<j.id AND prior.state!='done')
+            ORDER BY j.priority DESC,(u.job<=?),u.job,u.id""", (time.time(), self.cursor)).fetchall()
+
     def schedule(self):
         while len(self.active) < self.process_limit:
-            rows = self.db.execute("""
-                SELECT u.*,j.config FROM units u JOIN jobs j ON j.id=u.job
-                WHERE u.state IN ('queued','retry') AND u.ready<=? AND j.state!='failed'
-                AND NOT EXISTS (SELECT 1 FROM jobs prior WHERE prior.subscription=j.subscription
-                                AND prior.id<j.id AND prior.state!='done')
-                ORDER BY (u.job<=?),u.job,u.id""", (time.time(), self.cursor)).fetchall()
+            rows = self.runnable()
             for r in rows:
-                readers = sum(1 for job, role in self.active.values() if job == r["job"] and role == "read")
+                readers = sum(1 for info in self.active.values()
+                              if info["job"] == r["job"] and info["role"] == "read")
                 if r["role"] != "read" or readers < 2:
                     break
             else:
@@ -89,13 +126,57 @@ class Supervisor:
             pcb = AgentPCB(unit["id"], unit["attempt"], f"{name}@{version}", {})
             self.pcbs[pcb.unit] = pcb
             task = asyncio.create_task(self.execute(unit))
-            self.active[task] = (unit["job"], unit["role"])
+            self.active[task] = {"job": unit["job"], "role": unit["role"], "unit": unit["id"],
+                                 "priority": unit.get("priority", 0), "attempt": unit["attempt"]}
+
+    def maybe_preempt(self):
+        rows = self.runnable()
+        pending = None
+        for r in rows:
+            if r["role"] != "read":
+                pending = r
+                break
+            readers = sum(1 for info in self.active.values()
+                          if info["job"] == r["job"] and info["role"] == "read")
+            if readers < 2:
+                pending = r
+                break
+        if pending is None or not self.active:
+            return
+        permit_full = self.permits.used >= self.permits.slots
+        process_full = len(self.active) >= self.process_limit
+        if not (permit_full or process_full):
+            return
+        victims = [(task, info) for task, info in self.active.items()
+                   if not task.done() and info["priority"] < pending["priority"]]
+        if not victims:
+            return
+
+        def rank(item):
+            task, info = item
+            pcb = self.pcbs.get(info["unit"])
+            state = pcb.state if pcb else "READY"
+            order = ({"RUNNING": 0, "BLOCKED": 1, "READY": 2} if permit_full
+                     else {"READY": 0, "BLOCKED": 1, "RUNNING": 2})
+            return (info["priority"], order.get(state, 3), info["unit"])
+
+        victims.sort(key=rank)
+        task, info = victims[0]
+        self.preempted.add(info["unit"])
+        with self.db:
+            self.db.execute("""INSERT INTO audit(job,unit,attempt,op,target,outcome,elapsed_ms,reason,created)
+                               VALUES(?,?,?,?,?,'ok',0,?,?)""",
+                            (info["job"], info["unit"], info["attempt"], "preempt",
+                             encode({"by_priority": pending["priority"]}), "被高优先级任务抢占", time.time()))
+        task.cancel()
 
     async def tick(self):
         for task in list(self.active):
             if task.done():
                 del self.active[task]
-                task.result()
+                if not task.cancelled():
+                    task.result()
+        self.maybe_preempt()
         self.schedule()
         await asyncio.sleep(.02)
 
@@ -103,6 +184,22 @@ class Supervisor:
         for task in self.active:
             task.cancel()
         await asyncio.gather(*self.active, return_exceptions=True)
+
+    async def model_call(self, priority, fn, *args):
+        await self.models.acquire(priority)
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(None, fn, *args)
+        try:
+            value = await asyncio.shield(future)
+        except asyncio.CancelledError:
+            future.add_done_callback(lambda _: loop.call_soon_threadsafe(self.models.release))
+            raise
+        except BaseException:
+            self.models.release()
+            raise
+        else:
+            self.models.release()
+            return value
 
     def trace(self, unit, op, pcb):
         with self.db:
@@ -112,8 +209,8 @@ class Supervisor:
                              encode({"pgdir": pcb.pgdir_id, "continuation": pcb.continuation}), time.time()))
 
     def ps(self):
-        lines = ["UNIT  HOST_PID  JOB  ROLE     STATE     PGDIR            CONTINUATION"]
-        rows = self.db.execute("""SELECT u.*,j.config FROM units u JOIN jobs j ON u.job=j.id
+        lines = ["UNIT  HOST_PID  JOB  ROLE     PRIO  STATE     PGDIR            CONTINUATION"]
+        rows = self.db.execute("""SELECT u.*,j.config,j.priority AS priority FROM units u JOIN jobs j ON u.job=j.id
                                   WHERE u.state IN ('queued','running','retry') ORDER BY u.id""")
         for row in rows:
             cfg = json.loads(row["config"])
@@ -121,7 +218,8 @@ class Supervisor:
             state = pcb.state if pcb else ("RETRY" if row["state"] == "retry" else "READY")
             ref = pcb.pgdir_id if pcb else f'{cfg["source"]}@{cfg.get("source_version", 1)}'
             lines.append(f'{row["id"]:4}  {str(pcb.pid if pcb and pcb.pid else "-"):>8}  {row["job"]:3}  '
-                         f'{row["role"]:<7}  {state:<8}  {ref:<16} {pcb.continuation if pcb else "START"}')
+                         f'{row["role"]:<7}  {row["priority"]:<4}  {state:<8}  {ref:<16} '
+                         f'{pcb.continuation if pcb else "START"}')
         return "\n".join(lines) if len(lines) > 1 else lines[0] + "\n当前无活动工作单元"
 
     async def tool(self, unit, data, op, args, issued):
@@ -143,8 +241,8 @@ class Supervisor:
         elif op == "select_model" and role == "select" and args == {}:
             history = [r[0] for r in self.db.execute("SELECT paper FROM history WHERE subscription=?",
                                                      (data["config"]["id"],))]
-            async with self.models:
-                value = await asyncio.to_thread(select_by_model, data["papers"], data["config"], history)
+            value = await self.model_call(unit.get("priority", 0), select_by_model,
+                                          data["papers"], data["config"], history)
         elif op in ("read_abstract", "model") and role == "read" and args == {"fd": 3}:
             paper = self.pcbs[unit["id"]].handles[3]
             if op == "read_abstract":
@@ -152,9 +250,8 @@ class Supervisor:
                 return issued[op]
             if "read_abstract" not in issued:
                 raise PermissionError("请先读取本进程的摘要句柄")
-            async with self.models:
-                value = await asyncio.to_thread(read_card, paper)
-                validate_card(value, paper)
+            value = await self.model_call(unit.get("priority", 0), read_card, paper)
+            validate_card(value, paper)
         elif op == "publish" and role == "write" and set(args) == {"target", "markdown"} and args["target"] == data["target"]:
             if args["markdown"] != report(data):
                 raise ValueError("报告与已提交的阅读卡不一致")
@@ -208,7 +305,7 @@ class Supervisor:
 
         async def resume(continuation):
             pcb.state, pcb.continuation = "READY", continuation
-            await self.permits.acquire()
+            await self.permits.acquire(unit.get("priority", 0))
             pcb.state = "RUNNING"
             self.trace(unit, "resume", pcb)
 
@@ -257,7 +354,7 @@ class Supervisor:
             code = await asyncio.wait_for(conversation(), 120)
             error = f"Agent 退出码 {code}，未提交结果"
         except asyncio.CancelledError:
-            error = "主管停止"
+            error = "被高优先级任务抢占" if uid in self.preempted else "主管停止"
             raise
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -268,6 +365,7 @@ class Supervisor:
             if pcb.state == "RUNNING":
                 self.permits.release()
             self.pcbs.pop(uid, None)
+            self.preempted.discard(uid)
             if proc and proc.returncode is None:
                 try:
                     proc.kill()
@@ -286,8 +384,8 @@ class Supervisor:
                 state = self.db.execute("SELECT state FROM units WHERE id=?", (uid,)).fetchone()[0]
                 self.db.execute("UPDATE attempts SET ended=?,exit_code=?,note=? WHERE unit=? AND number=?",
                                 (time.time(), code, "" if state == "done" else error, uid, number))
-                if state != "done" and error == "主管停止":
-                    self.db.execute("UPDATE units SET state='queued',ready=0 WHERE id=?", (uid,))
+                if state != "done" and error in ("主管停止", "被高优先级任务抢占"):
+                    self.db.execute("UPDATE units SET state='queued',ready=0,error=? WHERE id=?", (error, uid))
                 elif state != "done":
                     failures = unit["failures"]
                     retry = transient and failures < len(self.backoff)
