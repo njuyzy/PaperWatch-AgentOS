@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.paperwatch/
+.crush/
+.DS_Store
+.env
+*.pyc
+.venv/

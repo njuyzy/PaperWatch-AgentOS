@@ -1,0 +1,4 @@
+*
+!*.py
+!subscriptions.json
+!Dockerfile
